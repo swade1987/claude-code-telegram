@@ -455,7 +455,13 @@ class ClaudeSDKManager:
                     "excludedCommands": self.config.sandbox_excluded_commands or [],
                 },
                 system_prompt=base_prompt,
-                setting_sources=["project"],
+                # Upstream default is ["project"], which silently excludes the
+                # user-level ~/.claude config: global CLAUDE.md, skills, and
+                # hooks (including a PreToolUse hook that blocks a risky tool
+                # call) never load. Load all three sources so a Telegram
+                # session behaves identically to an interactive `claude`
+                # session on this machine.
+                setting_sources=["user", "project", "local"],
                 stderr=_stderr_callback,
             )
 
