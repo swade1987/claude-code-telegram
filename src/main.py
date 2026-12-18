@@ -49,6 +49,9 @@ def setup_logging(debug: bool = False) -> None:
         format="%(message)s",
         stream=sys.stdout,
     )
+    # httpx logs every request URL at INFO, and Telegram API URLs carry the bot
+    # token, so at INFO each call would write the token to the log in plain text.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     # Configure structlog
     structlog.configure(
