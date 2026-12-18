@@ -1,7 +1,5 @@
 """Command handlers for bot operations."""
 
-import os
-import signal
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -12,10 +10,12 @@ from telegram.ext import ContextTypes
 
 from ...claude.facade import ClaudeIntegration
 from ...config.settings import Settings
-from ...projects import PrivateTopicsUnavailableError, load_project_registry
+from ...projects import PrivateTopicsUnavailableError
 from ...security.audit import AuditLogger
 from ...security.validators import SecurityValidator
 from ...storage.models import SessionModel
+from ..commands import _is_private_chat
+from ..utils.effort import get_effort
 from ..utils.html_format import escape_html
 
 logger = structlog.get_logger()
@@ -40,12 +40,6 @@ def _get_thread_project_root(
     if not thread_context:
         return None
     return Path(thread_context["project_root"]).resolve()
-
-
-def _is_private_chat(update: Update) -> bool:
-    """Return True when update is from a private chat."""
-    chat = update.effective_chat
-    return bool(chat and getattr(chat, "type", "") == "private")
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -121,6 +115,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• <code>/cd &lt;dir&gt;</code> - Change directory\n"
         f"• <code>/projects</code> - Show available projects\n"
         f"• <code>/status</code> - Show session status\n"
+        f"• <code>/effort [level]</code> - Show or set reasoning effort\n"
         f"• <code>/actions</code> - Show quick actions\n"
         f"• <code>/git</code> - Git repository commands\n\n"
         f"<b>Quick Start:</b>\n"
@@ -172,6 +167,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "• <code>/continue [message]</code> - Explicitly continue last session\n"
         "• <code>/end</code> - End current session and clear context\n"
         "• <code>/status</code> - Show session and usage status\n"
+        "• <code>/effort [level]</code> - Show or set reasoning effort\n"
         "• <code>/export</code> - Export session history\n"
         "• <code>/actions</code> - Show context-aware quick actions\n"
         "• <code>/git</code> - Git repository information\n\n"
@@ -203,106 +199,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
     await update.message.reply_text(help_text, parse_mode="HTML")
-
-
-async def sync_threads(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Synchronize project topics in the configured forum chat."""
-    settings: Settings = context.bot_data["settings"]
-    audit_logger: AuditLogger = context.bot_data.get("audit_logger")
-    user_id = update.effective_user.id
-
-    if not settings.enable_project_threads:
-        await update.message.reply_text(
-            "ℹ️ <b>Project thread mode is disabled.</b>", parse_mode="HTML"
-        )
-        return
-
-    manager = context.bot_data.get("project_threads_manager")
-    if not manager:
-        await update.message.reply_text(
-            "❌ <b>Project thread manager not initialized.</b>", parse_mode="HTML"
-        )
-        return
-
-    status_msg = await update.message.reply_text(
-        "🔄 <b>Syncing project topics...</b>", parse_mode="HTML"
-    )
-
-    if settings.project_threads_mode == "private":
-        if not _is_private_chat(update):
-            await status_msg.edit_text(
-                "❌ <b>Private Thread Mode</b>\n\n"
-                "Run <code>/sync_threads</code> in your private chat with the bot.",
-                parse_mode="HTML",
-            )
-            return
-        target_chat_id = update.effective_chat.id
-    else:
-        if settings.project_threads_chat_id is None:
-            await status_msg.edit_text(
-                "❌ <b>Group Thread Mode Misconfigured</b>\n\n"
-                "Set <code>PROJECT_THREADS_CHAT_ID</code> first.",
-                parse_mode="HTML",
-            )
-            return
-        if (
-            not update.effective_chat
-            or update.effective_chat.id != settings.project_threads_chat_id
-        ):
-            await status_msg.edit_text(
-                "❌ <b>Group Thread Mode</b>\n\n"
-                "Run <code>/sync_threads</code> in the configured project threads group.",
-                parse_mode="HTML",
-            )
-            return
-        target_chat_id = settings.project_threads_chat_id
-
-    try:
-        if not settings.projects_config_path:
-            await status_msg.edit_text(
-                "❌ <b>Project thread mode is misconfigured</b>\n\n"
-                "Set <code>PROJECTS_CONFIG_PATH</code> to a valid YAML file.",
-                parse_mode="HTML",
-            )
-            if audit_logger:
-                await audit_logger.log_command(user_id, "sync_threads", [], False)
-            return
-
-        registry = load_project_registry(
-            config_path=settings.projects_config_path,
-            approved_directory=settings.approved_directory,
-        )
-        manager.registry = registry
-        context.bot_data["project_registry"] = registry
-
-        result = await manager.sync_topics(context.bot, chat_id=target_chat_id)
-        await status_msg.edit_text(
-            "✅ <b>Project topic sync complete</b>\n\n"
-            f"• Created: <b>{result.created}</b>\n"
-            f"• Reused: <b>{result.reused}</b>\n"
-            f"• Renamed: <b>{result.renamed}</b>\n"
-            f"• Reopened: <b>{result.reopened}</b>\n"
-            f"• Closed: <b>{result.closed}</b>\n"
-            f"• Deactivated: <b>{result.deactivated}</b>\n"
-            f"• Failed: <b>{result.failed}</b>",
-            parse_mode="HTML",
-        )
-        if audit_logger:
-            await audit_logger.log_command(user_id, "sync_threads", [], True)
-    except PrivateTopicsUnavailableError:
-        await status_msg.edit_text(
-            manager.private_topics_unavailable_message(),
-            parse_mode="HTML",
-        )
-        if audit_logger:
-            await audit_logger.log_command(user_id, "sync_threads", [], False)
-    except Exception as e:
-        await status_msg.edit_text(
-            f"❌ <b>Project topic sync failed</b>\n\n{escape_html(str(e))}",
-            parse_mode="HTML",
-        )
-        if audit_logger:
-            await audit_logger.log_command(user_id, "sync_threads", [], False)
 
 
 async def new_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -401,6 +297,7 @@ async def continue_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 working_directory=current_dir,
                 user_id=user_id,
                 session_id=claude_session_id,
+                effort=get_effort(context),
             )
         else:
             # No session in context, try to find the most recent session
@@ -415,6 +312,7 @@ async def continue_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 user_id=user_id,
                 working_directory=current_dir,
                 prompt=prompt or default_prompt,
+                effort=get_effort(context),
             )
 
         if claude_response:
@@ -425,11 +323,11 @@ async def continue_session(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await status_msg.delete()
 
             # Format and send Claude's response
-            from ..utils.formatting import ResponseFormatter
+            from ..utils.formatting import ResponseFormatter, with_stop_reason
 
             formatter = ResponseFormatter(settings)
             formatted_messages = formatter.format_claude_response(
-                claude_response.content
+                with_stop_reason(claude_response)
             )
 
             for msg in formatted_messages:
@@ -910,6 +808,7 @@ async def session_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "",
         f"📂 Directory: <code>{relative_path}/</code>",
         f"🤖 Claude Session: {'✅ Active' if claude_session_id else '❌ None'}",
+        f"⚙️ Effort: <code>{get_effort(context) or 'default'}</code>",
         usage_info.rstrip(),
         f"🕐 Last Update: {update.message.date.strftime('%H:%M:%S UTC')}",
     ]
@@ -1230,34 +1129,6 @@ async def git_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except Exception as e:
         await update.message.reply_text(f"❌ <b>Git Error</b>\n\n{str(e)}")
         logger.error("Error in git_command", error=str(e), user_id=user_id)
-
-
-async def restart_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /restart command - gracefully restart the bot process.
-
-    Sends a confirmation message then triggers SIGTERM so systemd
-    (or any process manager with restart-on-exit) brings the bot back up.
-
-    Auth: protected by the auth middleware (group -2) which raises
-    ``ApplicationHandlerStop`` for unauthenticated users before any
-    handler in group 10 runs.  No per-handler check is needed.
-    """
-    audit_logger: AuditLogger = context.bot_data.get("audit_logger")
-    user_id = update.effective_user.id
-
-    await update.message.reply_text(
-        "🔄 <b>Restarting bot…</b>\n\nBack shortly.",
-        parse_mode="HTML",
-    )
-
-    if audit_logger:
-        await audit_logger.log_command(user_id, "restart", [], True)
-
-    logger.info("Restart requested via /restart command", user_id=user_id)
-
-    # SIGTERM triggers the existing graceful-shutdown handler in main.py;
-    # systemd Restart=always will bring the process back up.
-    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def _format_file_size(size: int) -> str:

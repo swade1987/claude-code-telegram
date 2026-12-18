@@ -24,6 +24,7 @@ from claude_agent_sdk import (
     CLIConnectionError,
     CLIJSONDecodeError,
     CLINotFoundError,
+    EffortLevel,
     Message,
     PermissionResultAllow,
     PermissionResultDeny,
@@ -54,6 +55,60 @@ logger = structlog.get_logger()
 # Fallback message when Claude produces no text but did use tools.
 TASK_COMPLETED_MSG = "✅ Task completed. Tools used: {tools_summary}"
 
+# Fallback message when a run stopped early without producing any text. The
+# stop-reason footer carries the warning and the reason, so this only reports
+# what the run got done -- otherwise the two stack up as "stopped" twice.
+TASK_STOPPED_MSG = "No final response. Tools used: {tools_summary}"
+
+# ResultMessage.subtype reported by the CLI for a run that ran to completion.
+RESULT_SUBTYPE_SUCCESS = "success"
+
+
+def _as_error_list(value: Any) -> List[str]:
+    """Normalise ResultMessage.errors into a list of strings."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [str(item) for item in value if item]
+    return [str(value)]
+
+
+def _as_denial_list(value: Any) -> List[Dict[str, Any]]:
+    """Normalise ResultMessage.permission_denials into a list of dicts.
+
+    The SDK types this ``list[Any]`` and passes the CLI payload through
+    untouched, so accept both snake_case and camelCase keys and tolerate
+    entries that are not dicts at all.
+    """
+    if not value or not isinstance(value, list):
+        return []
+
+    denials: List[Dict[str, Any]] = []
+    for item in value:
+        if isinstance(item, dict):
+            tool_name = item.get("tool_name") or item.get("toolName")
+            tool_input = item.get("tool_input")
+            if tool_input is None:
+                tool_input = item.get("toolInput")
+            denials.append(
+                {
+                    "tool_name": str(tool_name) if tool_name else "unknown",
+                    "tool_input": tool_input if isinstance(tool_input, dict) else {},
+                }
+            )
+        else:
+            name = getattr(item, "tool_name", None)
+            tool_input = getattr(item, "tool_input", None)
+            denials.append(
+                {
+                    "tool_name": str(name) if name else "unknown",
+                    "tool_input": tool_input if isinstance(tool_input, dict) else {},
+                }
+            )
+    return denials
+
 
 @dataclass
 class ClaudeResponse:
@@ -68,6 +123,23 @@ class ClaudeResponse:
     error_type: Optional[str] = None
     tools_used: List[Dict[str, Any]] = field(default_factory=list)
     interrupted: bool = False
+    # Why the run ended.  All optional so existing construction sites keep
+    # working; populated from ResultMessage when the SDK reports them.
+    result_subtype: Optional[str] = None
+    stop_reason: Optional[str] = None
+    terminal_reason: Optional[str] = None
+    errors: List[str] = field(default_factory=list)
+    permission_denials: List[Dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def completed_normally(self) -> bool:
+        """Whether the run reached its own end rather than being cut short.
+
+        ``None`` means the CLI reported no subtype at all (older versions, or a
+        result that bypassed the query loop), which we treat as normal so that
+        nothing regresses into a spurious warning.
+        """
+        return self.result_subtype in (None, RESULT_SUBTYPE_SUCCESS)
 
 
 @dataclass
@@ -216,6 +288,16 @@ GUARDED_TOOLS = FILE_TOOLS | BASH_TOOLS
 _FILE_PATH_KEYS = ("file_path", "path", "notebook_path")
 
 
+def _allow_rule_tool(rule: str) -> str:
+    """Return the tool an allow rule applies to.
+
+    A scoped rule such as ``Bash(git:*)`` or ``Read(//etc/**)`` pre-approves
+    the calls it matches just as a bare ``Bash`` pre-approves every call, so
+    both must be stripped when the tool has to reach can_use_tool.
+    """
+    return rule.split("(", 1)[0].strip()
+
+
 def _make_can_use_tool_callback(
     security_validator: SecurityValidator,
     working_directory: Path,
@@ -339,6 +421,7 @@ class ClaudeSDKManager:
         approval_callback: Optional[
             Callable[[str, Dict[str, Any]], Awaitable[bool]]
         ] = None,
+        effort: Optional[EffortLevel] = None,
     ) -> ClaudeResponse:
         """Execute Claude Code command via SDK."""
         start_time = asyncio.get_event_loop().time()
@@ -371,22 +454,24 @@ class ClaudeSDKManager:
                     path=str(claude_md_path),
                 )
 
-            # When DISABLE_TOOL_VALIDATION=true, pass [] (not None) for
-            # allowed/disallowed tools. ClaudeAgentOptions declares these
-            # as list[str] with default_factory=list, so None violates the
-            # dataclass contract. The pinned SDK guards with a truthiness
-            # check and tolerates None, but the project floats on ^0.1.39
-            # and nothing promises that guard survives a minor bump. Both
-            # values are falsy, so the CLI omits the flags either way --
-            # which is the intent of DISABLE_TOOL_VALIDATION=true (#206).
-            sdk_allowed_tools: Optional[List[str]]
-            sdk_disallowed_tools: Optional[List[str]]
+            # Always pass a list (never None) for allowed/disallowed tools.
+            # ClaudeAgentOptions declares both as list[str] with
+            # default_factory=list. 0.1.x guarded with a truthiness check and
+            # tolerated None; 0.2 does not -- the transport calls
+            # list(options.allowed_tools), and the connect-time shadowing
+            # check iterates it, so None raises TypeError before the CLI even
+            # starts. Both settings are Optional, and a true
+            # DISABLE_TOOL_VALIDATION deliberately sends nothing (#206), so
+            # normalise every path to a list. [] and None are both falsy, so
+            # the CLI omits the flags either way.
+            sdk_allowed_tools: List[str]
+            sdk_disallowed_tools: List[str]
             if self.config.disable_tool_validation:
                 sdk_allowed_tools = []
                 sdk_disallowed_tools = []
             else:
-                sdk_allowed_tools = self.config.claude_allowed_tools
-                sdk_disallowed_tools = self.config.claude_disallowed_tools
+                sdk_allowed_tools = list(self.config.claude_allowed_tools or [])
+                sdk_disallowed_tools = list(self.config.claude_disallowed_tools or [])
 
             # The can_use_tool callback below is purely reactive: the SDK only
             # invokes it when the CLI sends a can_use_tool control request, and
@@ -394,6 +479,8 @@ class ClaudeSDKManager:
             # allowed_tools is therefore pre-approved and its boundary check
             # never runs. Strip them so each call is routed to the callback,
             # which allows everything that passes validation. Issue #219.
+            # Scoped rules such as Bash(git:*) are pre-approvals too and are
+            # stripped by the tool they name.
             boundary_checks_active = (
                 self.security_validator is not None
                 and not self.config.disable_tool_validation
@@ -415,11 +502,15 @@ class ClaudeSDKManager:
             if boundary_checks_active:
                 tools_to_strip = tools_to_strip | GUARDED_TOOLS
 
-            if sdk_allowed_tools is not None and tools_to_strip:
-                gated = [t for t in sdk_allowed_tools if t in tools_to_strip]
+            if tools_to_strip:
+                gated = [
+                    rule
+                    for rule in sdk_allowed_tools
+                    if _allow_rule_tool(rule) in tools_to_strip
+                ]
                 if gated:
                     sdk_allowed_tools = [
-                        tool for tool in sdk_allowed_tools if tool not in tools_to_strip
+                        rule for rule in sdk_allowed_tools if rule not in gated
                     ]
                     logger.debug(
                         "Routing guarded tools through can_use_tool",
@@ -437,6 +528,7 @@ class ClaudeSDKManager:
             options = ClaudeAgentOptions(
                 max_turns=self.config.claude_max_turns,
                 model=self.config.claude_model or None,
+                effort=effort,
                 max_budget_usd=self.config.claude_max_cost_per_request,
                 cwd=str(working_directory),
                 allowed_tools=sdk_allowed_tools,
@@ -644,16 +736,32 @@ class ClaudeSDKManager:
                 if last_exc is not None:
                     raise last_exc
 
-            # Extract cost, tools, and session_id from result message
+            # Extract cost, tools, session_id and stop reason from result message
             cost = 0.0
             tools_used: List[Dict[str, Any]] = []
             claude_session_id = None
             result_content = None
+            result_subtype: Optional[str] = None
+            result_num_turns: Optional[int] = None
+            stop_reason: Optional[str] = None
+            terminal_reason: Optional[str] = None
+            result_errors: List[str] = []
+            permission_denials: List[Dict[str, Any]] = []
             for message in messages:
                 if isinstance(message, ResultMessage):
                     cost = getattr(message, "total_cost_usd", 0.0) or 0.0
                     claude_session_id = getattr(message, "session_id", None)
                     result_content = getattr(message, "result", None)
+                    # getattr (not attribute access) throughout: older CLI
+                    # versions and the test doubles omit these fields.
+                    result_subtype = getattr(message, "subtype", None)
+                    result_num_turns = getattr(message, "num_turns", None)
+                    stop_reason = getattr(message, "stop_reason", None)
+                    terminal_reason = getattr(message, "terminal_reason", None)
+                    result_errors = _as_error_list(getattr(message, "errors", None))
+                    permission_denials = _as_denial_list(
+                        getattr(message, "permission_denials", None)
+                    )
                     current_time = asyncio.get_event_loop().time()
                     for msg in messages:
                         if isinstance(msg, AssistantMessage):
@@ -698,9 +806,15 @@ class ClaudeSDKManager:
                     previous_session_id=session_id,
                 )
 
-            # Use ResultMessage.result if available, fall back to message extraction
-            if result_content is not None:
-                content = str(result_content).strip()
+            # Some Anthropic-compatible providers (including OpenRouter) return
+            # an empty ResultMessage.result even though the AssistantMessage
+            # contains the actual reply. Only prefer a non-empty result so those
+            # providers still reach the message-extraction fallback (#171).
+            result_text = (
+                str(result_content).strip() if result_content is not None else ""
+            )
+            if result_text:
+                content = result_text
             else:
                 content_parts = []
                 for msg in messages:
@@ -714,6 +828,8 @@ class ClaudeSDKManager:
                             content_parts.append(str(msg_content))
                 content = "\n".join(content_parts).strip()
 
+            ran_to_completion = result_subtype in (None, RESULT_SUBTYPE_SUCCESS)
+
             if not content and tools_used:
                 tool_names = [
                     tool.get("name", "")
@@ -722,22 +838,54 @@ class ClaudeSDKManager:
                 ]
                 unique_tool_names = list(dict.fromkeys(tool_names))
                 tools_summary = ", ".join(unique_tool_names) or "unknown"
-                content = TASK_COMPLETED_MSG.format(tools_summary=tools_summary)
+                # Only claim completion when the CLI says the run completed.
+                # A run killed at the turn limit takes this same path (tools
+                # ran, no final text) and must not report success (#172).
+                template = TASK_COMPLETED_MSG if ran_to_completion else TASK_STOPPED_MSG
+                content = template.format(tools_summary=tools_summary)
+
+            # The CLI reports the authoritative turn count. Counting messages
+            # over-reports it -- every tool result arrives as another
+            # UserMessage -- and that number is now shown to the user in the
+            # stop-reason footer, so the approximation is only a fallback for
+            # a result that did not carry one.
+            if isinstance(result_num_turns, int) and result_num_turns >= 0:
+                num_turns = result_num_turns
+            else:
+                num_turns = len(
+                    [
+                        m
+                        for m in messages
+                        if isinstance(m, (UserMessage, AssistantMessage))
+                    ]
+                )
+
+            if not ran_to_completion or permission_denials or result_errors:
+                logger.info(
+                    "Claude run did not end cleanly",
+                    result_subtype=result_subtype,
+                    stop_reason=stop_reason,
+                    terminal_reason=terminal_reason,
+                    permission_denials=len(permission_denials),
+                    denied_tools=[d["tool_name"] for d in permission_denials],
+                    errors=result_errors,
+                    num_turns=num_turns,
+                    session_id=final_session_id,
+                )
 
             return ClaudeResponse(
                 content=content,
                 session_id=final_session_id,
                 cost=cost,
                 duration_ms=duration_ms,
-                num_turns=len(
-                    [
-                        m
-                        for m in messages
-                        if isinstance(m, (UserMessage, AssistantMessage))
-                    ]
-                ),
+                num_turns=num_turns,
                 tools_used=tools_used,
                 interrupted=interrupted,
+                result_subtype=result_subtype,
+                stop_reason=stop_reason,
+                terminal_reason=terminal_reason,
+                errors=result_errors,
+                permission_denials=permission_denials,
             )
 
         except asyncio.TimeoutError:

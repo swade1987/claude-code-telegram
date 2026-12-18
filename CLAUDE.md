@@ -22,7 +22,14 @@ poetry run pytest tests/unit/test_config.py -k test_name -v
 
 # Type checking only
 poetry run mypy src
+
+make test-boundary    # SDK-boundary replay tests (fake CLI, no credentials)
+make test-live        # Real Claude Code CLI; needs credentials, costs tokens
 ```
+
+### Testing the SDK boundary
+
+Changes to `src/claude/sdk_integration.py` need a test in `tests/boundary/`, not only a mocked unit test. Those tests run the real `ClaudeSDKClient` over `tests/harness/fake_cli.py`, which stands in for the CLI subprocess: assert on `fake_cli.last.argv` / `allowed_rules` / `settings` for what the CLI receives, and on `fake_cli.last.decisions` for whether each tool call was pre-approved, asked through `can_use_tool`, or denied. A test marked `xfail(strict=True)` pins an open bug; delete the marker in the PR that fixes it. The fake's permission emulation is checked against the real CLI by `tests/live/test_cli_contract.py` (nightly, `.github/workflows/live-cli.yml`).
 
 ## Architecture
 
@@ -52,7 +59,7 @@ Webhook POST /webhooks/{provider} -> Signature verification -> Deduplication
 -> NotificationService -> Rate-limited Telegram delivery
 ```
 
-**Classic mode** (`AGENTIC_MODE=false`): Same middleware chain, but routes through full command/message handlers in `src/bot/handlers/` with 13 commands and inline keyboards.
+**Classic mode** (`AGENTIC_MODE=false`): Same middleware chain, but routes through full command/message handlers in `src/bot/handlers/` with 15 commands and inline keyboards.
 
 ### Dependency Injection
 
@@ -71,6 +78,8 @@ context.bot_data["security_validator"]
 - `src/bot/middleware/` -- Auth, rate limit, security input validation
 - `src/bot/features/` -- Git integration, file handling, quick actions, session export
 - `src/bot/orchestrator.py` -- MessageOrchestrator: routes to agentic or classic handlers, project-topic routing
+- `src/bot/commands.py` -- commands both modes register (`/restart`, `/sync_threads`); not classic-mode code
+- `src/bot/utils/` -- formatting, HTML escaping, image extraction, error rendering (`error_messages.py`), working-directory tracking (`working_directory.py`), shared by both modes
 - `src/claude/` -- Claude integration facade, SDK/CLI managers, session management, tool monitoring
 - `src/projects/` -- Multi-project support: `registry.py` (YAML project config), `thread_manager.py` (Telegram topic sync/routing)
 - `src/storage/` -- SQLite via aiosqlite, repository pattern (users, sessions, messages, tool_usage, audit_log, cost_tracking, project_threads)
@@ -88,7 +97,7 @@ context.bot_data["security_validator"]
 
 The `can_use_tool` callback (`src/claude/sdk_integration.py`) validates Claude's own tool calls *before* they execute: file paths for `Read`/`Write`/`Edit`/`MultiEdit`/`NotebookEdit`/`NotebookRead` against `APPROVED_DIRECTORY`, and `Bash` commands against the directory boundary.
 
-The SDK consults this callback only when the Claude CLI sends a `can_use_tool` control request, and the CLI resolves allow rules first -- so a tool named in `CLAUDE_ALLOWED_TOOLS` is pre-approved and never reaches the callback. `ClaudeSDKManager.execute_command` therefore strips those guarded tools (`GUARDED_TOOLS`) from the `allowed_tools` it passes to the SDK, and sets `autoAllowBashIfSandboxed` to `False`, whenever a `SecurityValidator` is wired. Without this the checks are silently inert (issue #219). Removing a guarded tool from `CLAUDE_ALLOWED_TOOLS` does not disable it -- the callback allows anything that passes validation.
+The SDK consults this callback only when the Claude CLI sends a `can_use_tool` control request, and the CLI resolves allow rules first -- so a tool named in `CLAUDE_ALLOWED_TOOLS` is pre-approved and never reaches the callback. `ClaudeSDKManager.execute_command` therefore strips those guarded tools (`GUARDED_TOOLS`) from the `allowed_tools` it passes to the SDK -- including scoped rules like `Bash(git:*)`, matched by the tool they name -- and sets `autoAllowBashIfSandboxed` to `False`, whenever a `SecurityValidator` is wired. Without this the checks are silently inert (issue #219). Removing a guarded tool from `CLAUDE_ALLOWED_TOOLS` does not disable it -- the callback allows anything that passes validation.
 
 `DISABLE_TOOL_VALIDATION=true` restores the fully permissive behaviour: no `allowed_tools`/`disallowed_tools` are sent, guarded tools are not routed through the callback, and sandboxed Bash is auto-approved. Trusted environments only.
 
@@ -130,7 +139,7 @@ All datetimes use timezone-aware UTC: `datetime.now(UTC)` (not `datetime.utcnow(
 
 ### Agentic mode
 
-Agentic mode commands: `/start`, `/new`, `/status`, `/verbose`, `/repo`. If `ENABLE_PROJECT_THREADS=true`: `/sync_threads`. To add a new command:
+Agentic mode commands: `/start`, `/new`, `/status`, `/verbose`, `/effort`, `/repo`, `/restart`. If `ENABLE_PROJECT_THREADS=true`: `/sync_threads`. To add a new command:
 
 1. Add handler function in `src/bot/orchestrator.py`
 2. Register in `MessageOrchestrator._register_agentic_handlers()`
@@ -138,6 +147,8 @@ Agentic mode commands: `/start`, `/new`, `/status`, `/verbose`, `/repo`. If `ENA
 4. Add audit logging for the command
 
 ### Classic mode
+
+Classic mode is scheduled for removal in 2.0 (roadmap item 4.1). Agentic code must not import from `src/bot/handlers/`: anything both modes need lives in `src/bot/commands.py` or `src/bot/utils/`, and `tests/unit/test_bot/test_agentic_imports.py` fails if `orchestrator.py` gains another `from .handlers` import.
 
 1. Add handler function in `src/bot/handlers/command.py`
 2. Register in `MessageOrchestrator._register_classic_handlers()`

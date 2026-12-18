@@ -82,8 +82,8 @@ def deps():
     }
 
 
-def test_agentic_registers_6_commands(agentic_settings, deps):
-    """Agentic mode registers start, new, status, verbose, repo, restart commands."""
+def test_agentic_registers_7_commands(agentic_settings, deps):
+    """Agentic mode registers its seven supported commands."""
     orchestrator = MessageOrchestrator(agentic_settings, deps)
     app = MagicMock()
     app.add_handler = MagicMock()
@@ -100,17 +100,18 @@ def test_agentic_registers_6_commands(agentic_settings, deps):
     ]
     commands = [h[0][0].commands for h in cmd_handlers]
 
-    assert len(cmd_handlers) == 6
+    assert len(cmd_handlers) == 7
     assert frozenset({"start"}) in commands
     assert frozenset({"new"}) in commands
     assert frozenset({"status"}) in commands
     assert frozenset({"verbose"}) in commands
+    assert frozenset({"effort"}) in commands
     assert frozenset({"repo"}) in commands
     assert frozenset({"restart"}) in commands
 
 
-def test_classic_registers_14_commands(classic_settings, deps):
-    """Classic mode registers all 14 commands."""
+def test_classic_registers_15_commands(classic_settings, deps):
+    """Classic mode registers all 15 commands."""
     orchestrator = MessageOrchestrator(classic_settings, deps)
     app = MagicMock()
     app.add_handler = MagicMock()
@@ -125,7 +126,7 @@ def test_classic_registers_14_commands(classic_settings, deps):
         if isinstance(call[0][0], CommandHandler)
     ]
 
-    assert len(cmd_handlers) == 14
+    assert len(cmd_handlers) == 15
 
 
 def test_agentic_registers_text_document_photo_handlers(agentic_settings, deps):
@@ -156,25 +157,34 @@ def test_agentic_registers_text_document_photo_handlers(agentic_settings, deps):
 
 
 async def test_agentic_bot_commands(agentic_settings, deps):
-    """Agentic mode returns 6 bot commands."""
+    """Agentic mode returns 7 bot commands."""
     orchestrator = MessageOrchestrator(agentic_settings, deps)
     commands = await orchestrator.get_bot_commands()
 
-    assert len(commands) == 6
+    assert len(commands) == 7
     cmd_names = [c.command for c in commands]
-    assert cmd_names == ["start", "new", "status", "verbose", "repo", "restart"]
+    assert cmd_names == [
+        "start",
+        "new",
+        "status",
+        "verbose",
+        "effort",
+        "repo",
+        "restart",
+    ]
 
 
 async def test_classic_bot_commands(classic_settings, deps):
-    """Classic mode returns 14 bot commands."""
+    """Classic mode returns 15 bot commands."""
     orchestrator = MessageOrchestrator(classic_settings, deps)
     commands = await orchestrator.get_bot_commands()
 
-    assert len(commands) == 14
+    assert len(commands) == 15
     cmd_names = [c.command for c in commands]
     assert "start" in cmd_names
     assert "help" in cmd_names
     assert "git" in cmd_names
+    assert "effort" in cmd_names
     assert "restart" in cmd_names
 
 
@@ -182,7 +192,7 @@ async def test_restart_command_sends_sigterm(deps):
     """restart_command sends SIGTERM to the current process."""
     from unittest.mock import patch
 
-    from src.bot.handlers.command import restart_command
+    from src.bot.commands import restart_command
 
     update = MagicMock()
     update.effective_user.id = 123
@@ -191,7 +201,7 @@ async def test_restart_command_sends_sigterm(deps):
     context = MagicMock()
     context.bot_data = {"audit_logger": None}
 
-    with patch("src.bot.handlers.command.os.kill") as mock_kill:
+    with patch("src.bot.commands.os.kill") as mock_kill:
         await restart_command(update, context)
 
     import os
@@ -264,6 +274,7 @@ async def test_agentic_status_compact(agentic_settings, deps):
     call_args = update.message.reply_text.call_args
     text = call_args.args[0]
     assert "Session: none" in text
+    assert "Effort: default" in text
 
 
 async def test_agentic_text_calls_claude(agentic_settings, deps):
@@ -813,7 +824,9 @@ async def test_thread_mode_loads_and_persists_thread_state(group_thread_settings
 
     async def dummy_handler(update, context):
         assert context.user_data["claude_session_id"] == "old-session"
+        assert context.user_data["claude_effort"] == "high"
         context.user_data["claude_session_id"] = "new-session"
+        context.user_data["claude_effort"] = "max"
 
     wrapped = orchestrator._inject_deps(dummy_handler)
 
@@ -830,6 +843,7 @@ async def test_thread_mode_loads_and_persists_thread_state(group_thread_settings
             "-1001234567890:777": {
                 "current_directory": str(project_path),
                 "claude_session_id": "old-session",
+                "claude_effort": "high",
             }
         }
     }
@@ -839,6 +853,10 @@ async def test_thread_mode_loads_and_persists_thread_state(group_thread_settings
     assert (
         context.user_data["thread_state"]["-1001234567890:777"]["claude_session_id"]
         == "new-session"
+    )
+    assert (
+        context.user_data["thread_state"]["-1001234567890:777"]["claude_effort"]
+        == "max"
     )
 
 
@@ -1040,3 +1058,129 @@ async def test_bot_suffixed_command_not_forwarded(agentic_settings, deps):
     ) as mock_claude:
         await orchestrator._handle_unknown_command(update, context)
         mock_claude.assert_not_called()
+
+
+async def _run_agentic_text_with(claude_response, agentic_settings, deps):
+    """Drive agentic_text with a given ClaudeResponse and return the texts sent."""
+    orchestrator = MessageOrchestrator(agentic_settings, deps)
+
+    claude_integration = AsyncMock()
+    claude_integration.run_command = AsyncMock(return_value=claude_response)
+
+    update = MagicMock()
+    update.effective_user.id = 123
+    update.message.text = "Do something big"
+    update.message.message_id = 1
+    update.message.chat.send_action = AsyncMock()
+    update.message.reply_text = AsyncMock()
+
+    progress_msg = AsyncMock()
+    progress_msg.delete = AsyncMock()
+    update.message.reply_text.return_value = progress_msg
+
+    context = MagicMock()
+    context.user_data = {}
+    context.bot_data = {
+        "settings": agentic_settings,
+        "claude_integration": claude_integration,
+        "storage": None,
+        "rate_limiter": None,
+        "audit_logger": None,
+    }
+
+    await orchestrator.agentic_text(update, context)
+
+    # The first reply_text call is the progress message, not a response.
+    return [
+        call.args[0]
+        for call in update.message.reply_text.call_args_list[1:]
+        if call.args
+    ]
+
+
+async def test_agentic_text_reports_turn_limit(agentic_settings, deps):
+    """A run killed at the turn limit says so instead of claiming success (#172)."""
+    from src.claude.sdk_integration import ClaudeResponse
+
+    response = ClaudeResponse(
+        content="Started refactoring...",
+        session_id="session-abc",
+        cost=0.1,
+        duration_ms=100,
+        num_turns=10,
+        result_subtype="error_max_turns",
+        terminal_reason="max_turns",
+    )
+
+    sent = await _run_agentic_text_with(response, agentic_settings, deps)
+
+    assert sent, "expected a response message"
+    body = "\n".join(sent)
+    assert "turn limit reached after 10 turns" in body
+    assert "Send a message to continue" in body
+
+
+async def test_agentic_text_lists_blocked_tool_calls(agentic_settings, deps):
+    """Denials the bot itself generated are reported to the user."""
+    from src.claude.sdk_integration import ClaudeResponse
+
+    response = ClaudeResponse(
+        content="I could not write that file.",
+        session_id="session-abc",
+        cost=0.1,
+        duration_ms=100,
+        num_turns=2,
+        result_subtype="success",
+        permission_denials=[
+            {"tool_name": "Write", "tool_input": {"file_path": "/etc/hosts"}}
+        ],
+    )
+
+    sent = await _run_agentic_text_with(response, agentic_settings, deps)
+
+    body = "\n".join(sent)
+    assert "1 tool call was blocked" in body
+    assert "/etc/hosts" in body
+
+
+async def test_agentic_text_adds_no_footer_to_a_clean_run(agentic_settings, deps):
+    """A run that finished normally reads exactly as it did before."""
+    from src.claude.sdk_integration import ClaudeResponse
+
+    response = ClaudeResponse(
+        content="All done.",
+        session_id="session-abc",
+        cost=0.1,
+        duration_ms=100,
+        num_turns=2,
+        result_subtype="success",
+    )
+
+    sent = await _run_agentic_text_with(response, agentic_settings, deps)
+
+    body = "\n".join(sent)
+    assert "Stopped" not in body
+    assert "blocked" not in body
+
+
+async def test_agentic_text_does_not_say_stopped_twice(agentic_settings, deps):
+    """The turn-limit-mid-tool-use case: no final text, so the placeholder
+    stands in for the reply and the footer explains. One warning, not two."""
+    from src.claude.sdk_integration import TASK_STOPPED_MSG, ClaudeResponse
+
+    response = ClaudeResponse(
+        content=TASK_STOPPED_MSG.format(tools_summary="Bash, Read"),
+        session_id="session-abc",
+        cost=0.1,
+        duration_ms=100,
+        num_turns=10,
+        result_subtype="error_max_turns",
+        terminal_reason="max_turns",
+    )
+
+    sent = await _run_agentic_text_with(response, agentic_settings, deps)
+
+    body = "\n".join(sent)
+    assert "No final response. Tools used: Bash, Read" in body
+    assert "turn limit reached after 10 turns" in body
+    assert body.count("⚠️") == 1
